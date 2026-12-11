@@ -1,0 +1,535 @@
+:showtitle:
+:toc: left
+:numbered:
+:icons: font
+:state: predraft
+:revremark: State: {state}
+:authors: Jason King <jason.brian.king@gmail.com>
+:sponsor: TBD
+
+= IPD 67 Link Layer Discovery Protocol (LLDP) support
+{authors}
+
+[cols="3"]
+|===
+|Authors: {authors}
+|Sponsor: {sponsor}
+|State: {state}
+|===
+
+== Introduction
+
+The Link Layer Discovery Protocol (LLDP), defined by IEEE 802.1AB, lets a
+station advertise its identity and capabilities to the systems directly
+attached to it, and learn the same about them.  Nearly every managed switch
+supports it.  Operators rely on it to answer questions such as "which switch
+port is this NIC plugged into?", to verify cabling, and to feed inventory and
+topology tools.
+
+illumos has no LLDP implementation.  An operator who wants one must find and
+run a third-party daemon, which knows nothing of illumos datalink names, topo
+labels, SMF, privileges, or dynamic reconfiguration.
+
+This IPD proposes adding native LLDP support to illumos:
+
+* `lldpd(8)`, a daemon that runs an LLDP agent on each eligible datalink.  An
+  agent transmits information about the local system and its port, and
+  receives and stores what its neighbors send.
+* `lldp(8)`, a command to observe agents, neighbors, and statistics, and to
+  manage lldpd's configuration.
+* `liblldp`, a private library shared by the two, containing the client side
+  of a door interface to lldpd, an LLDPDU parser, and the definitions of
+  lldpd's configurable properties.
+* An RCM module so that links in use by lldpd can still be offlined and
+  removed.
+* An SMF service, `svc:/network/lldpd:default`, which holds lldpd's
+  configuration.
+
+== Background
+
+=== LLDP in brief
+
+LLDP is a one-way protocol: there are no requests or replies.  Each LLDP
+agent periodically sends an LLDP Data Unit (LLDPDU) to a reserved multicast
+address, using EtherType `0x88cc`.  A receiving agent stores the
+information until its time to live (TTL) expires, or until the sender
+replaces or withdraws it.
+
+An LLDPDU is a sequence of type-length-value (TLV) structures:
+
+* Three mandatory TLVs: the Chassis ID, the Port ID, and the TTL.  Together,
+  the chassis and port IDs (the _MSAP identifier_) identify the sender.
+* Optional core TLVs: Port Description, System Name, System Description,
+  System Capabilities, and Management Address.
+* Organizationally specific TLVs, identified by an OUI and subtype.  IEEE
+  802.1 (e.g. Port VLAN ID, VLAN Name, Link Aggregation) and IEEE 802.3
+  (e.g. MAC/PHY Configuration/Status, Maximum Frame Size) define the most
+  widely used ones.  Others include LLDP-MED (TIA-1057) and DCBX.
+
+802.1AB defines three destination addresses, each with a different scope.
+`01:80:c2:00:00:0e` (nearest bridge) is never forwarded by a bridge, so an
+agent using it only ever sees the device at the other end of its cable.  The
+nearest non-TPMR bridge and nearest customer bridge addresses can cross some
+bridges.
+
+An agent's behaviour is governed by state machines and parameters defined by
+the standard: `msgTxInterval`, `msgTxHold` (the TTL is their product),
+`reinitDelay`, `txCreditMax`, `msgFastTx`, and `txFastInit`.  An agent that
+stops transmitting sends a _shutdown_ LLDPDU (TTL 0), so its neighbors
+discard its information immediately rather than waiting for it to age out.
+
+=== Prior art
+
+Oracle Solaris 11 added an LLDP implementation administered with
+`lldpadm(8)`.  It postdates the illumos fork, so illumos has no code or
+interfaces to build on or to be compatible with.
+
+Several portable LLDP daemons exist.  They implement the protocol, but
+generally identify ports by OS interface names, have their own configuration
+files and command-line tools, and have no knowledge of illumos-specific
+facilities.
+
+== Goals and non-goals
+
+The goals of this work are to:
+
+* Run an LLDP agent on each physical datalink and link aggregation, in
+  transmit-only, receive-only, or transmit-and-receive mode, following the
+  802.1AB-2016 state machines.
+* Receive and decode the core, IEEE 802.1, and IEEE 802.3 TLVs, and keep each
+  neighbor's most recent LLDPDU so that any TLV can be shown, even ones lldpd
+  doesn't understand.
+* Identify ports in the terms illumos administrators already use: datalink
+  names, hardware names, and topo labels.
+* Make agents, neighbors, and statistics observable with a command whose
+  output follows the conventions of `dladm(8)` and `ipadm(8)`, including
+  parsable output.
+* Hold all configuration in SMF, protected by authorizations, and make it
+  manageable with the same command without using `svccfg(8)` directly.
+* Cope with links appearing, disappearing, being renamed, and being
+  dynamically reconfigured.
+* Run with the least privilege needed.
+* Notify interested consumers when a link's neighbors change.
+
+The initial work will not:
+
+* Decode LLDP-MED, DCBX, or other organizationally specific TLVs.  These are
+  shown as raw data.
+* Implement an SNMP agent for the LLDP-V2-MIB.  The data and statistics
+  lldpd keeps are modelled on the MIB, so this could be added later.
+* Use the nearest non-TPMR bridge or nearest customer bridge addresses.  Only
+  the nearest bridge address is used.
+* Run agents on VNICs, etherstubs, tunnels, or other virtual links.
+* Run agents on the individual ports of a link aggregation (see
+  <<aggregations>>).
+
+== Overview
+
+[cols="2,3,5"]
+|===
+|Component |Location |Description
+
+|`lldpd`
+|`/usr/lib/inet/lldpd`
+|The daemon.  Runs one LLDP agent per eligible link.
+
+|`lldp`
+|`/usr/sbin/lldp`
+|Observability and administration command.
+
+|`liblldp`
+|`/usr/lib/liblldp.so.1`
+|Private library: door client, LLDPDU parser, property definitions, and
+string conversions.
+
+|`SUNW_lldp_rcm.so`
+|`/usr/lib/rcm/modules`
+|RCM module that releases links lldpd holds open.
+
+|`lldpd.xml`
+|`/lib/svc/manifest/network`
+|The `svc:/network/lldpd:default` service and its configuration.
+
+|`mau.txt`
+|`/usr/share/lldpdata`
+|Names of IANA MAU types, used to display a neighbor's link type.
+
+|`<sys/sysevent/lldp.h>`
+|`/usr/include/sys/sysevent`
+|Definitions for the neighbor change event.
+|===
+
+All of these are delivered by a new package, `pkg:/system/network/lldp`.
+
+== lldpd
+
+=== Agents and links
+
+lldpd creates an agent for each physical datalink, and for each link
+aggregation (see <<aggregations>>).  An agent for a physical link is named,
+and its configuration looked up, by the link's hardware name (for example
+`igb0`) rather than its datalink name (for example `net0`).  The hardware
+name doesn't change when a link is renamed, so an agent's configuration stays
+with the physical port.  An aggregation has no hardware name, so its agent is
+named by its datalink name.
+
+lldpd learns about links in several ways:
+
+* At startup, it walks the datalinks known to `dlmgmtd`.
+* While running, it subscribes to the `ESC_DATALINK_PHYS_ADD` sysevent that
+  `dlmgmtd` posts when a physical link is attached.
+* On `svcadm refresh`, it rescans.  Nothing announces the creation or
+  deletion of an aggregation, so this is how its agents are added and
+  removed.
+* Links being removed are handled through RCM (see <<rcm>>).
+
+Each agent opens its link with DLPI, enables the nearest bridge multicast
+address, and binds to the LLDP EtherType.  DLPI link up and link down
+notifications drive the agent's `portEnabled` state, so an agent stops
+transmitting while its link is down and flushes its neighbors' information,
+as the standard requires.  When an agent is disabled, or lldpd stops, the
+agent sends a shutdown LLDPDU before closing the link.
+
+Each agent runs in its own thread.  lldpd's main thread handles signals,
+sysevents, timers, and requests to create or destroy agents.
+
+=== Identifying the system and its ports
+
+The Chassis ID must be unique, and should be stable for as long as possible.
+Its source is configurable:
+
+[cols="1,4"]
+|===
+|Source |Chassis ID
+
+|`topo`
+|topo's chassis-id (from SMBIOS, or the PROM on SPARC).
+
+|`uuid`
+|The SMBIOS system UUID.
+
+|`serial`
+|An SMBIOS serial number (system, then chassis, then baseboard).
+
+|`macaddr`
+|The lowest primary MAC address of the physical Ethernet links, preferring
+universally administered addresses.
+
+|`hostid`
+|The hostid, as `hostid(1)` prints it.
+
+|`local`
+|An administrator-supplied value.
+
+|`auto`
+|The first of `topo`, `uuid`, `serial`, `macaddr`, and `hostid` that is
+available.  This is the default.
+|===
+
+Firmware is often shipped with placeholder values ("To Be Filled By O.E.M.",
+an all-zero UUID, and so on); those are treated as missing.
+
+The Port ID of each agent can be the datalink name (the default), the
+hardware name, the factory MAC address, the port's topo label, or an
+administrator-supplied value.  Unless overridden, the Port Description is
+derived from what's known about the port (its datalink name, topo label, and
+device description) less whatever the Port ID already says.
+
+=== Transmitted TLVs
+
+Which optional TLVs an agent sends is configurable per agent.
+
+[cols="1,2,1,3"]
+|===
+|Group |TLV |Default |Notes
+
+.5+|Core
+|Port Description |Sent |
+|System Name |Sent |The hostname, unless configured.
+|System Description |Sent |From `uname(2)`, unless configured.
+|System Capabilities |Sent |
+|Management Address |Not sent |Not yet implemented.
+
+.5+|IEEE 802.1
+|Port VLAN ID |Not sent |Not yet implemented.
+|Port and Protocol VLAN ID |Not sent |Not yet implemented.
+|VLAN Name |Not sent |Not yet implemented.
+|Management VID |Not sent |Not yet implemented.
+|Link Aggregation |Not sent |Aggregations only (see <<aggregations>>).
+
+.2+|IEEE 802.3
+|MAC/PHY Configuration/Status |Not sent |Physical links only.  The MAU type
+comes from the link's `media` property, and auto-negotiation state and
+advertised capabilities from the `adv_*_cap` properties.
+|Maximum Frame Size |Not sent |
+|===
+
+=== Received information
+
+Each agent keeps a table of its neighbors, indexed by MSAP identifier.  An
+entry is removed when its TTL expires, when the neighbor sends a shutdown
+LLDPDU, or when the link goes down.  The number of neighbors per agent is
+limited (by default to 32); LLDPDUs from neighbors beyond the limit are
+dropped and counted.
+
+lldpd validates each LLDPDU's mandatory TLVs, but stores the LLDPDU as
+received rather than a decoded form.  Clients decode it with liblldp.  This
+keeps lldpd simple, and means a client can display TLVs that lldpd itself
+doesn't understand.
+
+Each agent keeps the statistics defined by 802.1AB (frames sent, received,
+discarded, and in error, TLVs discarded and unrecognized, and neighbor
+inserts, deletes, drops, and age-outs).
+
+=== Privileges
+
+lldpd runs as the `netadm` user and group.  It retains `PRIV_NET_RAWACCESS`
+in its permitted set, enabling it only while opening a link, and drops all
+other privileges after startup.
+
+=== Neighbor change notifications
+
+lldpd publishes an `EC_LLDP`/`ESC_LLDP_REMOTE_CHANGE` event on the
+`org.illumos:lldp:events` event channel when an agent's neighbor information
+changes: a neighbor is added, removed, or sends different information.  This
+is the equivalent of the LLDP-V2-MIB's `lldpV2RemTablesChange` notification.
+
+The event identifies the agent's link and includes its neighbor count and
+its cumulative insert, update, delete, age-out, and drop counters, so a
+subscriber can tell what kinds of change happened since the previous event.
+Events are rate limited per agent (by default, to one every 30 seconds), and
+can be disabled per agent.
+
+Using an event channel rather than `syseventd` means lldpd needs no
+additional privileges to publish events.
+
+[[rcm]]
+=== Dynamic reconfiguration
+
+Each agent holds its link open, which would otherwise prevent the link from
+being detached.  A new RCM module registers interest in the links lldpd has
+agents for.  When a link is offlined, lldpd sends a shutdown LLDPDU and
+closes it; if the offline is undone, lldpd reopens the link; when the link
+is removed, lldpd destroys the agent.
+
+If lldpd isn't running, the module has nothing to release, and every request
+succeeds.
+
+== Configuration
+
+All of lldpd's configuration is held as properties of
+`svc:/network/lldpd:default`, which is disabled by default.  lldpd reads them
+at startup and when refreshed.  Properties are organized into property
+groups:
+
+[cols="1,4"]
+|===
+|Property group |Contents
+
+|`daemon`
+|Daemon settings, such as the logging level.
+
+|`config`
+|System-wide settings: the system name and description, and the Chassis ID
+source (`chassis_id_type`) and value.
+
+|`default`
+|Agent properties that apply to every agent, unless overridden.
+
+|_hardware name_ (e.g. `igb0`)
+|Agent properties for one agent, overriding the defaults.
+|===
+
+An agent's configuration is built in layers: the built-in defaults, then
+any properties in the `default` property group, then any in the agent's own
+property group.  Since hardware and datalink names must end with a digit, an
+agent's property group can't collide with the fixed property group names.
+
+The agent properties are:
+
+[cols="2,1,4"]
+|===
+|Property |Default |Description
+
+|`admin_status` |`txrx` |`disabled`, `tx`, `rx`, or `txrx`.
+|`port_id_type` |`ifname` |Port ID source: `ifname`, `hwname`, `macaddr`,
+`label`, or `local`.
+|`port_id` | |Port ID when `port_id_type` is `local` (agent property groups
+only, since a Port ID must be unique within the system).
+|`port_desc` |derived |Port Description TLV contents.
+|`tx_tlvs` |`port-desc,sys-name,sys-desc,sys-cap` |Optional core TLVs to send.
+|`tx_8021_tlvs` |`none` |IEEE 802.1 TLVs to send.
+|`tx_8023_tlvs` |`none` |IEEE 802.3 TLVs to send.
+|`tx_interval` |30 |`msgTxInterval`, in seconds.
+|`tx_hold_multiplier` |4 |`msgTxHold`.
+|`reinit_delay` |2 |`reinitDelay`, in seconds.
+|`tx_credit_max` |5 |`txCreditMax`.
+|`tx_fast_interval` |1 |`msgFastTx`, in seconds.
+|`tx_fast_init` |4 |`txFastInit`.
+|`neighbor_max` |32 |Maximum number of neighbors per agent.
+|`notify` |`true` |Publish neighbor change events.
+|`notification_interval` |30 |Minimum time between events, in seconds.
+|===
+
+The property groups and the service's actions are protected by a new
+authorization, `solaris.smf.manage.lldp`, which is added to the _Network
+Management_ rights profile.  The manifest includes SMF templates describing
+each property and its allowed values.
+
+== The lldp command
+
+`lldp(8)` follows the conventions of `dladm(8)` and `ipadm(8)`: output is
+produced with libofmt, `-o` selects fields, and `-p` produces parsable
+output.  Links are named by datalink name; agents for renamed links show
+both names.
+
+[cols="2,5"]
+|===
+|Subcommand |Description
+
+|`show-neighbors [-w] [-v \| -x \| [-p] -o field[,...]] [link]`
+|Show each agent's neighbors.  `-v` decodes every TLV; `-x` dumps the
+LLDPDU in hex; `-w` waits for and shows changes.
+
+|`show-agent [-v \| [-p] -o field[,...]] [link]`
+|Show each agent's state and what it is advertising.
+
+|`show-system [-v \| [-p] -o field[,...]]`
+|Show the system-wide information lldpd advertises, including the Chassis
+ID and where it came from.
+
+|`stats [[-p] -o field[,...]] [link ...]`
+|Show each agent's statistics.
+
+|`set-agentprop`, `reset-agentprop`, `show-agentprop`
+|Set, reset, and show agent properties, for one link or for `default`.
+
+|`enable-agent [-m tx\|rx\|txrx]`, `disable-agent`
+|Set an agent's `admin_status`.
+
+|`set-sysprop`, `reset-sysprop`, `show-sysprop`
+|Set, reset, and show system-wide properties.
+|===
+
+The property subcommands change the SMF configuration and then refresh
+lldpd, so administrators never need to use `svccfg(8)` directly.  Values are
+validated against the property definitions in liblldp before being set, and
+`show-agentprop` and `show-sysprop` show each property's current value, its
+source (built-in default, `default` property group, or link), and its
+possible values.
+
+For example (output is illustrative):
+
+----
+$ lldp show-agent
+LINK      DEVICE    MODE      STATE     NBRS  PORT
+net0      igb0      txrx      active    1     net0
+net1      igb1      txrx      down      0     net1
+aggr0     --        txrx      active    1     aggr0
+
+$ lldp show-neighbors
+LINK      SYSNAME           CHASSIS            PORT          CAPS  EXPIRES
+net0      sw-core-01        00:1b:21:3c:4d:5e  Gi1/0/12      B     117
+aggr0     sw-core-01        00:1b:21:3c:4d:5e  Po1           B     94
+
+# lldp set-agentprop -p tx_8023_tlvs=phy-cfg,mtu net0
+----
+
+== liblldp
+
+liblldp is a private library (`ILLUMOSprivate`).  It contains:
+
+* The client side of a door interface to lldpd (`/var/run/lldp_door`), used
+  to retrieve agents, neighbors, statistics, and system information, to wait
+  for changes, and (for the RCM module) to request that a link be released.
+  The door protocol is versioned, and laid out identically for ILP32 and
+  LP64 consumers.
+* An LLDPDU parser and TLV iterator, and functions to convert TLV contents
+  to strings.
+* Definitions of lldpd's configurable properties: names, types, defaults,
+  ranges, and allowed values.  Both lldpd and lldp(8) use these, so they
+  can't disagree.
+
+Door calls that return information require no privileges, so, as with
+`dladm show-link`, any user can observe agents and neighbors.  Requests that
+change what lldpd is doing with a link, which are meant for the RCM module,
+require the caller to be in lldpd's zone and to have `PRIV_SYS_DL_CONFIG`.
+
+[[aggregations]]
+== Link aggregations
+
+LLDP is meant to run on each physical link, including the ports of a link
+aggregation.  802.1AX-2014 extends the Link Aggregation TLV so that a
+receiver can tell whether it was sent from an individual aggregation port or
+from the aggregator as a whole.
+
+illumos makes running an agent on an aggregation port difficult:
+
+* The aggr driver opens each port as an exclusive MAC client, and fails
+  (`EBUSY`) if any other active client, such as lldpd's DLPI stream, has the
+  port open.
+* A DLPI consumer can avoid this by becoming passive (`DL_PASSIVE_REQ`), but
+  a passive client is never given a transmit path, and MAC silently drops
+  anything it sends.
+
+So initially, lldpd doesn't run agents on aggregation ports.  Instead, it
+runs an agent on the aggregation itself, which sends only the aggregator form
+of the Link Aggregation TLV (when `link-aggr` is configured), and doesn't
+send TLVs that describe a single physical link, such as MAC/PHY
+Configuration/Status.
+
+This has some operational consequences:
+
+* An enabled agent on a link prevents that link from being added to an
+  aggregation (`dladm create-aggr` and `dladm add-aggr` fail with `EBUSY`).
+  The agent must be disabled first, and lldpd refreshed afterwards.
+* An enabled agent on an aggregation prevents the aggregation from being
+  deleted, in the same way that plumbed IP interfaces do.
+
+== Stability
+
+The interfaces are initially committed as follows:
+
+[cols="2,1"]
+|===
+|Interface |Stability
+
+|`lldp(8)` subcommands, options, and fields |Uncommitted
+|`lldp(8)` parsable output |Uncommitted
+|`svc:/network/lldpd` properties |Uncommitted
+|`solaris.smf.manage.lldp` authorization |Uncommitted
+|`liblldp` |Private
+|lldpd door protocol |Private
+|LLDP sysevent class and attributes |Private
+|===
+
+== Open questions
+
+* *Configuration model.*  Agents could instead be SMF instances of a
+  separate service (e.g. `svc:/network/lldp/agent:igb0`), with lldpd acting
+  as their delegated restarter.  Agent defaults would then be properties of
+  that service, each instance could override them, and agents could be
+  enabled, disabled, and observed with the standard SMF tools.  Is that
+  worth the additional complexity?
+* *Aggregation ports.*  Running agents on individual aggregation ports needs
+  kernel work.  Possibilities include letting the aggr driver send and
+  receive LLDP on its ports on lldpd's behalf (as it already does for LACP),
+  or allowing a passive MAC client to transmit.
+* *Unimplemented TLVs.*  Management Address and the 802.1 VLAN TLVs are
+  configurable but not yet sent.  Should they be implemented before
+  integration, or removed until they are?
+* *Zones.*  lldpd and its agents run in the global zone.  Should a non-global
+  zone with an exclusive IP stack be able to see the neighbors of its links?
+* *Naming.*  Should the command or its subcommands resemble Oracle Solaris's
+  `lldpadm(8)`, to ease migration?
+
+== References
+
+* IEEE Std 802.1AB-2016, _Station and Media Access Control Connectivity
+  Discovery_.
+* IEEE Std 802.1Q-2018, Annex D, _IEEE 802.1 Organizationally Specific TLVs_.
+* IEEE Std 802.3-2018, Clause 79, _IEEE 802.3 Organizationally Specific Link
+  Layer Discovery Protocol (LLDP) type, length, and value (TLV) information
+  elements_.
+* IEEE Std 802.1AX-2014, _Link Aggregation_.
+* https://www.iana.org/assignments/ianamau-mib[IANA-MAU-MIB].
