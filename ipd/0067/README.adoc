@@ -308,6 +308,7 @@ lldpd runs as the `netadm` user and group.  It retains `PRIV_NET_RAWACCESS`
 in its permitted set, enabling it only while opening a link, and drops all
 other privileges after startup.
 
+[[notifications]]
 === Neighbor change notifications
 
 lldpd publishes an `EC_LLDP`/`ESC_LLDP_REMOTE_CHANGE` event on the
@@ -536,9 +537,12 @@ aggr0     sw-core-01        00:1b:21:3c:4d:5e  Po1           B     94
 # lldp set-agentprop -p tx_8023_tlvs=phy-cfg,mtu net0
 ----
 
+[[liblldp]]
 == liblldp
 
-liblldp is a private library (`ILLUMOSprivate`).  It contains:
+liblldp is the library through which lldp(8) and the RCM module talk to
+lldpd, and which lldpd and lldp(8) share for decoding and configuration.
+It contains:
 
 * The client side of a door interface to lldpd (`/var/run/lldp_door`), used
   to retrieve agents, neighbors, statistics, and system information, to wait
@@ -551,10 +555,220 @@ liblldp is a private library (`ILLUMOSprivate`).  It contains:
   ranges, and allowed values.  Both lldpd and lldp(8) use these, so they
   can't disagree.
 
-Door calls that return information require no privileges, so, as with
-`dladm show-link`, any user can observe agents and neighbors.  Requests that
-change what lldpd is doing with a link, which are meant for the RCM module,
-require the caller to be in lldpd's zone and to have `PRIV_SYS_DL_CONFIG`.
+IMPORTANT: Every interface in liblldp is initially private
+(`ILLUMOSprivate`), and the header is not delivered.  This section is
+strictly informative: it describes the interfaces as they currently exist,
+to show what information lldpd makes available and how, and is not a
+commitment to any of them.  The intention is to eventually make at least
+some of them public, so that other software, such as monitoring, inventory,
+and orchestration tools, can interact with lldpd without parsing the output
+of lldp(8).  <<liblldp-public>> describes what would need to be resolved
+first.
+
+=== Conventions
+
+* Functions that talk to lldpd return 0 on success or an `errno` value on
+  failure.  `ECONNREFUSED` means lldpd isn't running, and `ENOENT` means
+  lldpd has no agent for the requested link.
+* A link can be given by its hardware name (e.g. `igb0`) or, if it has been
+  renamed, its datalink name.  Results always identify an agent by its
+  hardware name (or, for an aggregation, its datalink name), as lldpd does.
+  A `NULL` link means every agent.
+* Functions that return an array allocate it; the caller frees it with the
+  matching `_free()` function.  Requests whose replies don't fit in a single
+  door call are paged by the library, so callers always get the complete
+  result.
+* Functions that format a value into a caller's buffer have `snprintf(3C)`
+  semantics: they return the length of the full result, and truncate it to
+  fit.
+* Strings from received TLVs are never assumed to be NUL-terminated, or to
+  be printable.
+
+=== Querying lldpd
+
+[cols="2,4"]
+|===
+|Function |Returns
+
+|`lldp_get_agents(link, &agents, &n)`
+|`lldp_agent_info_t` for each agent: its admin status and state, the Port ID
+and Port Description it sends, the MAC address and topo location of its
+port, the link's MAU type and auto-negotiation state, its neighbor count
+and limit, its transmit parameters and state (TTL, credit, seconds until
+the next LLDPDU, and so on), the TLVs it sends, and when its neighbors last
+changed.
+
+|`lldp_get_neighbors(link, &nbrs, &n)`
+|`lldp_neighbor_t` for each neighbor: the agent it was received on, the
+seconds left before its information ages out, and its most recent LLDPDU,
+exactly as received.  The LLDPDU is decoded with `lldp_pdu_parse()`.
+
+|`lldp_get_stats(link, &stats, &n)`
+|`lldp_stats_t` for each agent: its datalink id and an `lldp_agent_stats_t`,
+the LLDP-V2-MIB counters (frames sent, received, discarded, and in error;
+TLVs discarded and unrecognized; and neighbor inserts, updates, deletes,
+age-outs, and drops).
+
+|`lldp_get_system(&info)`
+|`lldp_system_info_t`: the Chassis ID lldpd sends and where it came from,
+the System Name, Description, and Capabilities, and totals of agents,
+active agents, and neighbors.
+|===
+
+An agent's state (`lldp_agent_state_t`) is what it is actually doing, as
+opposed to its admin status (`lldp_admin_status_t`), which is what it has
+been configured to do.  In order of precedence, it is _disabled_, _offline_
+(its link was offlined, e.g. for DR), _failed_ (its link couldn't be
+opened), _down_ (its link is down), _changing_ (its Port ID or the Chassis
+ID is changing), or _active_.
+
+=== Waiting for changes
+
+lldpd counts changes to any agent's neighbors, and agents being added or
+removed, with a generation number.  `lldp_wait_change(&gen, timeout)`
+returns the current generation if `gen` is 0, and otherwise waits for it to
+differ from `gen`, or for up to `timeout` seconds (at most 60).  A consumer
+can therefore keep its view of lldpd up to date by alternately calling
+`lldp_wait_change()` and re-reading what it needs; this is how
+`lldp show-neighbors -w` works.
+
+This complements the neighbor change events described in
+<<notifications>>.  The events identify which agent changed and are rate
+limited, while `lldp_wait_change()` wakes on any change and requires no
+access to `/dev/sysevent`.
+
+=== Parsing LLDPDUs
+
+`lldp_pdu_parse()` decodes an LLDPDU into an `lldp_pdu_t`, which is freed
+with `lldp_pdu_free()`.  It fails (with `EBADMSG`) only if the LLDPDU
+doesn't begin with valid Chassis ID, Port ID, and TTL TLVs.  Any other
+problem is recorded rather than causing a failure, so as much of a
+neighbor's information as possible can be shown:
+
+* `lp_present` records which of the single-valued optional TLVs were
+  received (`LLDP_PDU_SYS_NAME`, `LLDP_PDU_PHYCFG`, and so on).
+  Multi-valued TLVs, such as management addresses and VLAN names, are
+  arrays with a count.
+* `lp_flags` records problems with the LLDPDU as a whole: no End TLV, a TLV
+  running past the end of the data, or data after the End TLV.
+* TLVs that are malformed, or that appear more than once when they mustn't,
+  are collected in `lp_bad`.
+* TLVs that aren't decoded (reserved types, and organizationally specific
+  TLVs with an OUI or subtype liblldp doesn't know) are collected in
+  `lp_other`, with their OUI and subtype split out.
+
+The decoded TLVs are the core TLVs; the IEEE 802.1 Port VLAN ID, Port and
+Protocol VLAN ID, VLAN Name, Protocol Identity, Management VID, and Link
+Aggregation TLVs; and the IEEE 802.3 MAC/PHY Configuration/Status, Power via
+MDI, Link Aggregation (deprecated), and Maximum Frame Size TLVs.  Strings
+are returned as `lldp_str_t` (a pointer and a length into the parsed copy of
+the LLDPDU), and `lldp_str_print()` escapes anything unprintable so the
+result is always safe to display.
+
+For consumers that want the raw TLVs, `lldp_tlv_iter_init()` and
+`lldp_tlv_iter_next()` iterate over the TLVs of an LLDPDU, reporting each
+one's type, length, offset and value (and, for organizationally specific
+TLVs, its OUI, subtype, and information string), and detecting truncation.
+
+A short example, printing each neighbor's chassis and port IDs and system
+name:
+
+[source,c]
+----
+lldp_neighbor_t *nbrs;
+uint_t n;
+int err;
+
+if ((err = lldp_get_neighbors(NULL, &nbrs, &n)) != 0)
+	errx(EXIT_FAILURE, "failed to get neighbors: %s", strerror(err));
+
+for (uint_t i = 0; i < n; i++) {
+	lldp_pdu_t *pdu;
+	char chassis[1024], port[1024], name[1024] = "";
+
+	if (lldp_pdu_parse(nbrs[i].ln_pdu, nbrs[i].ln_pdu_len, &pdu) != 0)
+		continue;
+
+	(void) lldp_chassis_str(&pdu->lp_chassis, chassis, sizeof (chassis));
+	(void) lldp_port_str(&pdu->lp_port, port, sizeof (port));
+	if (pdu->lp_present & LLDP_PDU_SYS_NAME) {
+		(void) lldp_str_print(&pdu->lp_sys_name, name,
+		    sizeof (name), 0);
+	}
+	(void) printf("%s: %s %s %s\n", nbrs[i].ln_link, chassis, port,
+	    name);
+
+	lldp_pdu_free(pdu);
+}
+lldp_neighbors_free(nbrs, n);
+----
+
+=== String conversions
+
+liblldp provides the conversions lldp(8) uses to display what it receives,
+so that other consumers would display values the same way:
+
+* Chassis ID and Port ID values and subtypes (`lldp_chassis_str()`,
+  `lldp_port_str()`, and a short token and a localized description of each
+  subtype).
+* System capabilities (`lldp_caps_str()`, `lldp_cap_str()`).
+* Management addresses, their address families, and interface numbering
+  (`lldp_mgmt_addr_str()`, `lldp_mgmt_af_str()`, `lldp_mgmt_iftype_str()`).
+* MAU types and their duplex (`lldp_mau_str()`), using the same names as the
+  `media` link property in `dladm(8)`, and advertised auto-negotiation
+  capabilities (`lldp_autoneg_caps_str()`).
+* Well-known OUIs, TLV types, admin statuses, and agent states.
+
+`lldp_ether_media_to_mau()` maps the other way, from a `mac_ether_media_t`
+to a MAU type; lldpd uses it to fill in the MAC/PHY Configuration/Status
+TLV.
+
+=== Property definitions
+
+`lldp_propinfo()` looks up one of lldpd's SMF properties by name, and
+`lldp_propinfo_iter()` returns each in turn.  An `lldp_propinfo_t` gives a
+property's name and type (string, count, boolean, an enumeration, or a set
+of flags), whether it is a system or an agent property (and whether it can
+only be set for a single link), its property group, its limits, and its
+default.  `lldp_prop_val()`, `lldp_prop_name()`, and related functions
+convert between the names and values of enumerations and flags.
+
+lldpd uses these definitions to validate and apply its configuration, and
+lldp(8) to validate new values and to show each property's default and
+possible values, so the two can't disagree about what is valid.
+
+=== Link notifications
+
+`lldp_link_notify(event, linkid)` tells lldpd that a link is being offlined,
+has come back online, or has been removed.  It exists for the RCM module
+(see <<rcm>>), and requires the caller to be in lldpd's zone and to have
+`PRIV_SYS_DL_CONFIG`.  Every other door request requires no privileges, so,
+as with `dladm show-link`, any user can observe agents and neighbors.
+
+[[liblldp-public]]
+=== Toward a public interface
+
+The most likely candidates to become public are the query functions, the
+change notification, and the LLDPDU parser, since together they let other
+software find out what lldpd knows.  Before any of liblldp is made public,
+the following should be resolved:
+
+* `lldp_agent_info_t` and `lldp_system_info_t` are also the records lldpd
+  sends in its door replies, so making them public would freeze the door
+  protocol's layout as well.  A public interface would probably separate
+  the two, either by converting door records into public structures in the
+  library, or by using opaque handles with accessor functions, so that
+  fields can be added without breaking consumers.
+* `lldp_pdu_t` and the other decoded TLV types expose their layout directly,
+  which would have to be fixed, or similarly hidden, before they could be
+  committed.
+* The header currently also contains types used only inside lldpd
+  (`lldp_config_t` and `lldp_agent_config_t`), which should move to lldpd.
+* `lldp_link_notify()` and the property definitions are specific to the
+  RCM module and to managing lldpd's SMF configuration, and would remain
+  private.
+* The library would need versioned public symbols in place of the current
+  `ILLUMOSprivate` version, a delivered header, and manual pages.
 
 [[aggregations]]
 == Link aggregations
