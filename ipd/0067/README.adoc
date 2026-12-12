@@ -47,6 +47,9 @@ This IPD proposes adding native LLDP support to illumos:
 
 == Background
 
+Terms used by LLDP and the IEEE 802 standards that may be unfamiliar are
+defined in the <<glossary>>.
+
 === LLDP in brief
 
 LLDP is a one-way protocol: there are no requests or replies.  Each LLDP
@@ -73,7 +76,7 @@ nearest non-TPMR bridge and nearest customer bridge addresses can cross some
 bridges.
 
 An agent's behaviour is governed by state machines and parameters defined by
-the standard: `msgTxInterval`, `msgTxHold` (the TTL is their product),
+the standard: `msgTxInterval`, `msgTxHold` (the TTL is one more than their product),
 `reinitDelay`, `txCreditMax`, `msgFastTx`, and `txFastInit`.  An agent that
 stops transmitting sends a _shutdown_ LLDPDU (TTL 0), so its neighbors
 discard its information immediately rather than waiting for it to age out.
@@ -149,10 +152,6 @@ string conversions.
 |`lldpd.xml`
 |`/lib/svc/manifest/network`
 |The `svc:/network/lldpd:default` service and its configuration.
-
-|`mau.txt`
-|`/usr/share/lldpdata`
-|Names of IANA MAU types, used to display a neighbor's link type.
 
 |`<sys/sysevent/lldp.h>`
 |`/usr/include/sys/sysevent`
@@ -315,6 +314,7 @@ is removed, lldpd destroys the agent.
 If lldpd isn't running, the module has nothing to release, and every request
 succeeds.
 
+[[configuration]]
 == Configuration
 
 All of lldpd's configuration is held as properties of
@@ -522,6 +522,151 @@ The interfaces are initially committed as follows:
   zone with an exclusive IP stack be able to see the neighbors of its links?
 * *Naming.*  Should the command or its subcommands resemble Oracle Solaris's
   `lldpadm(8)`, to ease migration?
+
+[[glossary]]
+== Glossary
+
+=== Protocol basics
+
+LLDP agent::
+  The entity that runs LLDP on one port, transmitting, receiving, or both.
+  lldpd runs one agent per eligible link.
+
+LLDPDU::
+  LLDP Data Unit: a single LLDP frame.
+
+TLV::
+  Type-length-value: the encoding of each item of information in an
+  LLDPDU.
+
+Organizationally specific TLV::
+  A TLV defined by an organization other than 802.1AB itself, such as IEEE
+  802.1, IEEE 802.3, or TIA.  It is identified by the organization's OUI and
+  a subtype the organization assigns.
+
+OUI::
+  Organizationally Unique Identifier: a 24-bit value assigned by the IEEE to
+  identify an organization.  For example, `00-80-C2` is IEEE 802.1 and
+  `00-12-0F` is IEEE 802.3.
+
+EtherType::
+  The field in an Ethernet frame that identifies the protocol of its
+  payload.  LLDP's is `0x88CC`.
+
+Neighbor::
+  A system whose LLDPDUs an agent has received.  802.1AB calls the stored
+  information about neighbors the _remote systems data_.
+
+=== Identification
+
+Chassis ID::
+  Identifies the system sending an LLDPDU.  It can be one of several
+  subtypes, such as a MAC address or a locally assigned string.
+
+Port ID::
+  Identifies the port, within the sending system, that an LLDPDU was sent
+  from.  Like the Chassis ID, it can be one of several subtypes, such as an
+  interface name or a MAC address.
+
+MSAP identifier::
+  MAC Service Access Point identifier: the Chassis ID and Port ID together.
+  It uniquely identifies a neighbor's agent, and is how a receiver tells
+  whether an LLDPDU is from a new neighbor or updates an existing one.
+
+TTL::
+  Time to live: how long, in seconds, a receiver keeps the information in an
+  LLDPDU before discarding it.
+
+Shutdown LLDPDU::
+  An LLDPDU with a TTL of 0, sent when an agent stops transmitting, telling
+  its neighbors to discard its information immediately.
+
+=== Addressing and bridges
+
+Bridge::
+  The IEEE's term for what is commonly called a switch.
+
+TPMR::
+  Two-Port MAC Relay: a simple bridge with only two ports, such as a media
+  converter.
+
+Nearest bridge, nearest non-TPMR bridge, nearest customer bridge::
+  The three destination addresses LLDPDUs can be sent to, which differ in
+  how far the LLDPDUs travel.
+
+  * Nearest bridge (`01-80-C2-00-00-0E`): not forwarded by any bridge, so it
+    reaches only the device at the other end of the cable.
+  * Nearest non-TPMR bridge (`01-80-C2-00-00-03`): forwarded only by TPMRs.
+  * Nearest customer bridge (`01-80-C2-00-00-00`): forwarded by TPMRs and
+    provider bridges, but not by customer bridges.
+
+=== Transmission parameters
+
+msgTxInterval, msgTxHold, reinitDelay, txCreditMax, msgFastTx, txFastInit::
+  The 802.1AB names for the parameters that control transmission.  The
+  lldpd property for each is listed under <<configuration>>.
+
+  * `msgTxInterval`: the time between regular transmissions.
+  * `msgTxHold`: the multiplier applied to `msgTxInterval` to get the TTL.
+  * `reinitDelay`: how long an agent waits after being disabled before it
+    can be re-initialized.
+  * `txCreditMax`: the most LLDPDUs an agent can send in a burst, for
+    example when its information changes rapidly.
+  * `msgFastTx` and `txFastInit`: the interval between, and number of,
+    LLDPDUs sent in quick succession when a new neighbor is detected, so
+    that the neighbor learns about the agent promptly.
+
+portEnabled::
+  The state machine variable recording whether an agent's port is
+  operational (for lldpd, whether the link is up).
+
+=== IEEE 802.1 and 802.3 information
+
+VLAN, VID, PVID::
+  Virtual LAN; VLAN identifier; and Port VLAN ID, the VLAN that a port
+  assigns untagged frames to.
+
+Management VID::
+  The VLAN on which a device can be managed.
+
+MAU::
+  Medium Attachment Unit: 802.3's term for the physical layer type of a
+  link, such as 1000BASE-T or 10GBASE-SR.  In LLDP it is reported as a
+  number assigned by IANA in the IANA-MAU-MIB.
+
+PHY::
+  The physical layer device of a link.
+
+Auto-negotiation::
+  How the two ends of a link agree on its speed, duplex, and other
+  parameters.
+
+Aggregation port, aggregator::
+  In 802.1AX, an aggregation port is one of the physical links in a link
+  aggregation, and the aggregator is the single logical link built from
+  them.
+
+LACP::
+  Link Aggregation Control Protocol: the protocol, defined by 802.1AX, that
+  the two ends of a link aggregation use to agree on which links are part of
+  it.
+
+=== Related standards and protocols
+
+LLDP-MED::
+  LLDP Media Endpoint Discovery (ANSI/TIA-1057): extensions to LLDP for
+  devices such as IP phones, including network policy and power
+  management.
+
+DCBX::
+  Data Center Bridging Exchange: a protocol, carried in LLDP TLVs, used to
+  configure Data Center Bridging features such as priority-based flow
+  control.
+
+MIB, LLDP-V2-MIB::
+  A Management Information Base is the data model used by SNMP.  The
+  LLDP-V2-MIB, defined by 802.1AB, is the MIB for LLDP; the statistics and
+  notifications lldpd provides are modelled on it.
 
 == References
 
