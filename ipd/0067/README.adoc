@@ -337,7 +337,8 @@ source (`chassis_id_type`) and value.
 |Agent properties that apply to every agent, unless overridden.
 
 |_hardware name_ (e.g. `igb0`)
-|Agent properties for one agent, overriding the defaults.
+|Agent properties for one agent, overriding the defaults.  Created only when
+a link's agent is first configured, and must be of type `application`.
 |===
 
 An agent's configuration is built in layers: the built-in defaults, then
@@ -371,10 +372,88 @@ only, since a Port ID must be unique within the system).
 |`notification_interval` |30 |Minimum time between events, in seconds.
 |===
 
-The property groups and the service's actions are protected by a new
-authorization, `solaris.smf.manage.lldp`, which is added to the _Network
-Management_ rights profile.  The manifest includes SMF templates describing
-each property and its allowed values.
+The manifest includes SMF templates describing each property and its
+allowed values.
+
+[[authorizations]]
+=== Authorizations
+
+lldpd's configuration is protected by a new authorization,
+`solaris.smf.manage.lldp`, which is added to the _Network Management_ rights
+profile.  It is granted through the standard SMF mechanisms (see
+`smf_security(7)`):
+
+[cols="2,3,4"]
+|===
+|Property group |Authorization properties |What `solaris.smf.manage.lldp` allows
+
+|`general`
+|`action_authorization`, `value_authorization`
+|Refreshing and restarting lldpd (which the lldp(8) property subcommands do
+after every change), and enabling and disabling the service.
+
+|`daemon`, `config`, `default`
+|`modify_authorization`, `value_authorization`
+|Adding, changing, and deleting properties.
+
+|Per-link (e.g. `igb0`)
+|`modify_authorization`, `value_authorization`, added by lldp(8) when it
+creates the property group
+|Adding, changing, and deleting properties.
+|===
+
+`modify_authorization` is used rather than `value_authorization` alone
+because `value_authorization` only allows changing the values of properties
+that already exist.  lldp(8) sets a property by adding it to a property
+group, and resets one by deleting it, so that an unset property is
+inherited from the layer below.  Using only `value_authorization` would mean
+defining every property, with a value, in every property group, so the
+layers would no longer work: every property in an agent's property group
+would override the defaults.
+
+==== Tradeoff: per-link property groups
+
+The authorization properties of a property group only govern the properties
+inside it.  Creating or deleting a property group needs an authorization
+for the service as a whole: `solaris.smf.modify.application` for a property
+group of type `application`, or `solaris.smf.modify` for any other type.
+Per-link property groups therefore have type `application`, so that the
+narrower of the two is enough.
+
+Even so, `solaris.smf.modify.application` lets its holder create, delete, or
+change application property groups of _every_ service, which is far more
+than managing LLDP should need.  So, with only `solaris.smf.manage.lldp`, an
+administrator:
+
+* can change the system-wide configuration and the agent defaults;
+* can change the configuration of any link that already has a property
+  group (once lldp(8) creates one, it adds the authorization properties
+  that let `solaris.smf.manage.lldp` change it);
+* cannot configure a link for the first time, since that creates its
+  property group (lldp(8) reports that `solaris.smf.modify.application` is
+  needed);
+* cannot remove a link's property group.  When `lldp reset-agentprop`
+  resets a link's last property, it tries to delete the now-empty property
+  group, and leaves it in place if not authorized.  An empty property group
+  is harmless: the link uses the defaults, exactly as if it didn't exist.
+
+Alternatives considered were:
+
+* Delivering a property group for every link in the manifest.  This isn't
+  possible, since the set of links isn't known until the system runs.
+* Granting `solaris.smf.modify.application` in the _Network Management_
+  profile.  This would let anyone with that profile change the configuration
+  of unrelated services.
+* Making each agent an SMF instance of its own service, with lldpd as a
+  delegated restarter.  Instances could then be created by holders of a
+  service-specific authorization.  This is a larger change, discussed in
+  <<open-questions>>.
+
+A related, accepted consequence of using `modify_authorization` is that it
+also allows changing the authorization properties themselves.  A holder of
+`solaris.smf.manage.lldp` could therefore grant other authorizations access
+to lldpd's property groups.  This affects only lldpd's configuration, which
+the holder can already change.
 
 == The lldp command
 
@@ -503,6 +582,7 @@ The interfaces are initially committed as follows:
 |LLDP sysevent class and attributes |Private
 |===
 
+[[open-questions]]
 == Open questions
 
 * *Configuration model.*  Agents could instead be SMF instances of a
