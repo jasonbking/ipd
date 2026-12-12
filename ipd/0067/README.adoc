@@ -260,8 +260,30 @@ Which optional TLVs an agent sends is configurable per agent.
 |MAC/PHY Configuration/Status |Not sent |Physical links only.  The MAU type
 comes from the link's `media` property, and auto-negotiation state and
 advertised capabilities from the `adv_*_cap` properties.
-|Maximum Frame Size |Not sent |
+|Maximum Frame Size |Not sent |The link's MTU plus the Ethernet header,
+a VLAN tag, and the FCS (1522 for an MTU of 1500).  Re-advertised when the
+MTU changes.  See <<max-frame-size>>.
 |===
+
+[[max-frame-size]]
+==== Maximum Frame Size
+
+802.3 describes the Maximum Frame Size TLV as advertising the largest frame
+the MAC and PHY support.  lldpd instead advertises the largest frame the
+link is currently _configured_ to carry, derived from its MTU.  This is more
+useful to a neighbor, since it tells the neighbor what will actually get
+through (for example, whether jumbo frames are enabled).  Other
+implementations commonly do the same: Cumulus Linux advertises the port's
+configured MTU, and ExtremeXOS advertises 1518 unless jumbo frames are
+enabled, and the configured jumbo frame size if they are.
+
+Implementations also differ in the overhead they add to the MTU.  lldpd
+includes a VLAN tag, giving 1522 for an MTU of 1500, while ExtremeXOS's 1518
+does not.
+
+If the hardware maximum were wanted instead, the upper end of the range of
+values the link's `mtu` property accepts (as `dladm show-linkprop -p mtu`
+shows) could be used.
 
 === Received information
 
@@ -758,3 +780,7 @@ MIB, LLDP-V2-MIB::
   elements_.
 * IEEE Std 802.1AX-2014, _Link Aggregation_.
 * https://www.iana.org/assignments/ianamau-mib[IANA-MAU-MIB].
+* https://docs.nvidia.com/networking-ethernet-software/cumulus-linux-54/Layer-2/Link-Layer-Discovery-Protocol[Cumulus
+  Linux 5.4: Link Layer Discovery Protocol].
+* https://documentation.extremenetworks.com/ExtremeXOS%20v33.1.1%20User%20Guide/GUID-A35881A8-690A-404F-BADF-92493EAC8F23.shtml[ExtremeXOS
+  33.1.1 User Guide: Maximum frame size TLV].
